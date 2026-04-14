@@ -1,114 +1,209 @@
-# autoresearch
+# kernel-autoresearch
 
-This is an experiment to have the LLM do its own research.
+Autonomous kernel optimization research for `sparse_flash_attention_prefill` on Huawei Ascend 950.
+
+The idea: give an AI agent a real Triton kernel and let it experiment autonomously. It modifies the kernel, benchmarks it, checks correctness, keeps or discards, and repeats. You wake up to a log of experiments and (hopefully) a faster kernel.
 
 ## Setup
 
 To set up a new experiment, work with the user to:
 
-1. **Agree on a run tag**: propose a tag based on today's date (e.g. `mar5`). The branch `autoresearch/<tag>` must not already exist — this is a fresh run.
+1. **Agree on a run tag**: propose a tag based on today's date (e.g. `apr11`). The branch `autoresearch/<tag>` must not already exist — this is a fresh run.
 2. **Create the branch**: `git checkout -b autoresearch/<tag>` from current master.
-3. **Read the in-scope files**: The repo is small. Read these files for full context:
-   - `README.md` — repository context.
-   - `prepare.py` — fixed constants, data prep, tokenizer, dataloader, evaluation. Do not modify.
-   - `train.py` — the file you modify. Model architecture, optimizer, training loop.
-4. **Verify data exists**: Check that `~/.cache/autoresearch/` contains data shards and a tokenizer. If not, tell the human to run `uv run prepare.py`.
+3. **Read the in-scope files**: Read these files completely before starting:
+   - `bench.py` — fixed benchmark harness (correctness + profiling loop). Do not modify.
+   - `kernel.py` — primary file to modify. Contains the Triton kernel, Python launcher, and PyTorch reference.
+   - `../triton-ascend/` — Ascend-adapted Triton compiler. May be modified when kernel-level changes are insufficient.
+   - `../triton-ascend/third_party/ascend/AscendNPU-IR/` — BishenIR backend compiler. May be modified for deep compiler optimizations.
+4. **Verify hardware**: Confirm the NPU is accessible:
+   ```bash
+   python -c "import torch; import torch_npu; print(torch_npu.npu.is_available())"
+   ```
 5. **Initialize results.tsv**: Create `results.tsv` with just the header row. The baseline will be recorded after the first run.
-6. **Confirm and go**: Confirm setup looks good.
-
-Once you get confirmation, kick off the experimentation.
+6. **Confirm and go**: Confirm setup looks good, then kick off experimentation.
 
 ## Experimentation
 
-Each experiment runs on a single GPU. The training script runs for a **fixed time budget of 5 minutes** (wall clock training time, excluding startup/compilation). You launch it simply as: `uv run train.py`.
+Each experiment modifies `kernel.py` and measures end-to-end throughput using `bench.py`.
 
 **What you CAN do:**
-- Modify `train.py` — this is the only file you edit. Everything is fair game: model architecture, optimizer, hyperparameters, training loop, batch size, model size, etc.
 
-**What you CANNOT do:**
-- Modify `prepare.py`. It is read-only. It contains the fixed evaluation, data loading, tokenizer, and training constants (time budget, sequence length, etc).
-- Install new packages or add dependencies. You can only use what's already in `pyproject.toml`.
-- Modify the evaluation harness. The `evaluate_bpb` function in `prepare.py` is the ground truth metric.
+*In `kernel.py` (start here — fastest iteration loop):*
+- Design Autotune to sweep block sizes: `BLOCK_G`, `BLOCK_SBS`, `BLOCK_K`, `BLOCK_V`; adjust Triton compilation flags including but not limited to: `enable_mixed_cv`, `enable_auto_bind_sub_block`, `multibuffer`, `inject_barrier_all`
+- Change workspace memory layout (stride ordering, ND2NZ alignment for power-of-2 efficiency)
+- Reorganize QK/SV computation loops (tiling, loop ordering, prefetch)
+- Modify the softmax implementation (fused ops, numerical stability)
+- Adjust the K nope/rope split strategy or workspace shapes
+- Change the score store/load pattern — the current C→V domain crossing is required by Ascend's Cube/Vector pipeline split (Cube unit does matmuls, Vector unit does elementwise), but the dtype and layout of the crossing can be tuned
+- Try to maximize the overlapping of Cube/Vector pipelines since the hardware is a C/V heterogeneous architecture
+- Adjust `core_num` or the work-per-core partitioning (`bs1_per_core`)
+- If no more improvement can be done to the Triton kernel, wire in the `_gather` Triton kernel to move the host-side gather onto the NPU — the current CPU gather (lines ~370-380 in the launcher) is a host-device round-trip and is likely the single highest-impact optimization
 
-**The goal is simple: get the lowest val_bpb.** Since the time budget is fixed, you don't need to worry about training time — it's always 5 minutes. Everything is fair game: change the architecture, the optimizer, the hyperparameters, the batch size, the model size. The only constraint is that the code runs without crashing and finishes within the time budget.
+*In `../triton-ascend/` (when kernel-level changes are exhausted):*
+- **`lib/TritonAffinityOpt/DAGSync.cpp`** — sync scheduling between Cube/Vector ops; reduce unnecessary barriers
+- **`lib/TritonAffinityOpt/DAGSSBuffer.cpp`** — double-buffer and scratch-buffer allocation strategy
+- **`lib/TritonToLinalg/TritonOpConverter.cpp`** — tiling strategy during Triton→Linalg lowering
+- **`python/triton/compiler/compiler.py`** — pass pipeline ordering and configuration
+- Any other pass that affects code generation for the kernel
 
-**VRAM** is a soft constraint. Some increase is acceptable for meaningful val_bpb gains, but it should not blow up dramatically.
+*In `../triton-ascend/third_party/ascend/AscendNPU-IR/` (for deep compiler optimizations):*
+- **`bishengir/lib/Dialect/HIVM/Transforms/CVPipelining.cpp`** — Cube/Vector pipeline overlap and latency hiding
+- **`bishengir/lib/Dialect/HFusion/Transforms/AutoSchedule/`** — tiling sizes, loop ordering, scheduling strategies (`TilingUtils.cpp`, `ShallowCVSchedule.cpp`, `SingleCubeSchedule.cpp`)
+- **`bishengir/lib/Dialect/HIVM/Transforms/PlanMemory.cpp`** / **`OptMemPlanForPipeline.cpp`** — memory hierarchy allocation
+- **`bishengir/lib/Dialect/HIVM/Transforms/SyncSolver.cpp`** — fine-grained synchronization
+- **`bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout*.cpp`** — data layout transformations (fractal formats, strides)
+- Any other pass that affects the execution of `sparse_flash_attention_prefill_kernel_cvpipe`
 
-**Simplicity criterion**: All else being equal, simpler is better. A small improvement that adds ugly complexity is not worth it. Conversely, removing something and getting equal or better results is a great outcome — that's a simplification win. When evaluating whether to keep a change, weigh the complexity cost against the improvement magnitude. A 0.001 val_bpb improvement that adds 20 lines of hacky code? Probably not worth it. A 0.001 val_bpb improvement from deleting code? Definitely keep. An improvement of ~0 but much simpler code? Keep.
+**What you CANNOT do**:
+- Modify `bench.py` — it is the fixed ground truth
+- Change the external API of `triton_sparse_flash_attention_prefill` or `pytorch_dsa_prefill`
+- Loosen the correctness tolerance (`ATOL=1e-2`, `RTOL=1e-2` in `bench.py`)
 
-**The first run**: Your very first run should always be to establish the baseline, so you will run the training script as is.
+**The goal**: Minimize `npu_us_per_iter` while `correctness: pass`.
+
+**Optimization hierarchy** — escalate when the current level is exhausted:
+
+```
+kernel.py                    fastest iteration; start here always
+    ↓ (blocked)
+../triton-ascend/            compiler frontend; rebuilding required (make -C ../triton-ascend)
+    ↓ (blocked)
+AscendNPU-IR/                backend compiler; deeper rebuild required
+```
+
+When modifying the compiler (triton-ascend or AscendNPU-IR), rebuild before benchmarking:
+```bash
+# Rebuild triton-ascend (and AscendNPU-IR if it was changed)
+make -C ../triton-ascend install
+```
+Then re-install into the active Python environment so `import triton` picks up the changes:
+```bash
+pip install -e ../triton-ascend --no-build-isolation
+```
+
+**Simplicity criterion**: All else equal, simpler is better. A 1% gain that adds 50 lines of hacky code is probably not worth it. Equal throughput with simpler code? Keep it. Removing something and matching or beating the baseline? That's a win.
+
+**The first run**: Always establish the baseline first — run `bench.py` unmodified.
+
+## Ascend hardware notes
+
+- The Ascend NPU has separate **Cube** (matrix multiply) and **Vector** (elementwise) compute units. Moving data between them requires an explicit store-to-SRAM and reload — this is the "domain crossing" pattern in the score store/load. It's not a bug; it's the hardware model.
+- **L1 cache reuse**: Data loaded by a Cube op can stay in L1 if no Vector op touches L1 in between. The K_nope split was designed so QK and SV share the same K_nope data in L1 without eviction.
+- **ND2NZ DMA**: Ascend's DMA engine works most efficiently with power-of-2 innermost strides. The nope/rope workspace split (512 + 64 = 576 → two separate buffers of 512 and 64) was introduced to give the 512 buffer a power-of-2 stride.
+- The number of AI cores is queried at runtime via `driver.active.utils.get_device_properties("npu")["num_aicore"]` — don't hardcode it.
+
+## What is measured
+
+NPU kernel execution time of `sparse_flash_attention_prefill_kernel_cvpipe`,
+captured by msprof. The CPU-side gather does not appear in msprof's NPU
+timeline and is automatically excluded.
+
+`pytorch_dsa_prefill` is the fixed correctness reference — do not modify it.
 
 ## Output format
 
-Once the script finishes it prints a summary like this:
+`bench.py` outputs correctness only. `parse_prof.py` outputs the timing metric.
+Both write to `run.log`; check them together:
 
+```
+grep "^npu_us_per_iter:\|^correctness:" run.log
+```
+
+Example combined `run.log` tail:
 ```
 ---
-val_bpb:          0.997900
-training_seconds: 300.1
-total_seconds:    325.9
-peak_vram_mb:     45060.2
-mfu_percent:      39.80
-total_tokens_M:   499.6
-num_steps:        953
-num_params_M:     50.3
-depth:            8
+correctness: pass
+---
+npu_us_per_iter: 1850.40   (80 records / 100 expected iters, 148032.0 us total)
 ```
 
-Note that the script is configured to always stop after 5 minutes, so depending on the computing platform of this computer the numbers might look different. You can extract the key metric from the log file:
-
-```
-grep "^val_bpb:" run.log
-```
+`npu_us_per_iter` — NPU microseconds per kernel call, averaged over all shapes and iterations. **Lower is better.**
 
 ## Logging results
 
-When an experiment is done, log it to `results.tsv` (tab-separated, NOT comma-separated — commas break in descriptions).
+Log to `results.tsv` (tab-separated, NOT comma-separated). Do not commit this file.
 
-The TSV has a header row and 5 columns:
-
+Header + 5 columns:
 ```
-commit	val_bpb	memory_gb	status	description
+commit	npu_us_per_iter	correctness	status	description
 ```
 
 1. git commit hash (short, 7 chars)
-2. val_bpb achieved (e.g. 1.234567) — use 0.000000 for crashes
-3. peak memory in GB, round to .1f (e.g. 12.3 — divide peak_vram_mb by 1024) — use 0.0 for crashes
+2. npu_us_per_iter (e.g. 1850.40) — use 0.00 for crashes or correctness failures
+3. correctness: `pass` or `FAIL`
 4. status: `keep`, `discard`, or `crash`
-5. short text description of what this experiment tried
+5. short description of what this experiment tried
 
 Example:
+```
+commit	npu_us_per_iter	correctness	status	description
+a1b2c3d	1850.40	pass	keep	baseline
+b2c3d4e	1420.10	pass	keep	move gather to NPU via _gather kernel
+c3d4e5f	1890.00	pass	discard	BLOCK_G=32 — worse than baseline
+d4e5f6g	0.00	FAIL	crash	BLOCK_V=512 — OOM
+```
 
+## Kernel op analysis with msprof op
+
+When an experiment is unexpectedly slow or you want to understand *why* the
+kernel behaves as it does, use `msprof op` for detailed per-invocation hardware
+metrics: pipeline utilisation, memory access patterns, compute/memory stall
+breakdown, and instruction throughput — all scoped to the kernel by name.
+
+```bash
+COMMIT=$(git rev-parse --short HEAD)
+MSPROF_OP=1 msprof op \
+    --kernel-name=sparse_flash_attention_prefill_kernel_cvpipe \
+    --application="python bench.py" \
+    --output=./prof_op/${COMMIT}/
 ```
-commit	val_bpb	memory_gb	status	description
-a1b2c3d	0.997900	44.0	keep	baseline
-b2c3d4e	0.993200	44.2	keep	increase LR to 0.04
-c3d4e5f	1.005000	44.0	discard	switch to GeLU activation
-d4e5f6g	0.000000	0.0	crash	double model width (OOM)
-```
+
+Setting `MSPROF_OP=1` switches `bench.py` to op-analysis mode: it skips
+correctness, runs a single representative shape `(1, 4096, 2048, 16, 512, 64)`
+for 3 warmup + 5 measured iterations, and exits. This gives msprof op enough
+invocations to report stable metrics without a long run.
+
+Key metrics to look for in the msprof op output:
+
+| Metric | What it tells you |
+|---|---|
+| Cube utilisation | How well QK/SV matmuls are occupying the Cube unit |
+| Vector utilisation | Elementwise ops (softmax, LSE accumulation) efficiency |
+| L1 cache hit rate | Whether K_nope L1 reuse between QK and SV is working |
+| MTE (DMA) stall | Time blocked on ND2NZ transfers — signals alignment issues |
+| Pipeline bubble | Cube/Vector synchronisation gaps from domain crossings |
+
+Use these metrics to guide the next experiment, then return to the standard
+benchmark loop (`msprof --application=...`) to confirm the improvement.
 
 ## The experiment loop
 
-The experiment runs on a dedicated branch (e.g. `autoresearch/mar5` or `autoresearch/mar5-gpu0`).
+The experiment runs on a dedicated branch (e.g. `autoresearch/apr11`).
 
 LOOP FOREVER:
 
-1. Look at the git state: the current branch/commit we're on
-2. Tune `train.py` with an experimental idea by directly hacking the code.
-3. git commit
-4. Run the experiment: `uv run train.py > run.log 2>&1` (redirect everything — do NOT use tee or let output flood your context)
-5. Read out the results: `grep "^val_bpb:\|^peak_vram_mb:" run.log`
-6. If the grep output is empty, the run crashed. Run `tail -n 50 run.log` to read the Python stack trace and attempt a fix. If you can't get things to work after more than a few attempts, give up.
-7. Record the results in the tsv (NOTE: do not commit the results.tsv file, leave it untracked by git)
-8. If val_bpb improved (lower), you "advance" the branch, keeping the git commit
-9. If val_bpb is equal or worse, you git reset back to where you started
+1. Look at the git state: current branch/commit
+2. Modify `kernel.py` with an experimental idea
+3. `git commit`
+4. Run under msprof:
+   ```bash
+   COMMIT=$(git rev-parse --short HEAD)
+   msprof --application="python bench.py" --output=./prof/${COMMIT}/ > run.log 2>&1
+   ```
+5. Parse profiling results:
+   ```bash
+   python parse_prof.py ./prof/${COMMIT}/ >> run.log
+   ```
+6. Check: `grep "^npu_us_per_iter:\|^correctness:" run.log`
+7. If grep output is empty → the run crashed. Run `tail -n 50 run.log` to diagnose. Fix dumb bugs and retry; give up after a few attempts.
+8. If `correctness: FAIL` → treat as crash: log it and `git reset --hard HEAD~1`
+9. If `parse_prof.py` exits with ERROR → msprof may not have run correctly; check `run.log` for the msprof error output
+10. Record results in `results.tsv`
+11. If `npu_us_per_iter` decreased (faster) → keep the commit (advance the branch)
+12. If `npu_us_per_iter` is equal or higher (slower) → `git reset --hard HEAD~1`
 
-The idea is that you are a completely autonomous researcher trying things out. If they work, keep. If they don't, discard. And you're advancing the branch so that you can iterate. If you feel like you're getting stuck in some way, you can rewind but you should probably do this very very sparingly (if ever).
+**Timeout**: If `bench.py` runs longer than 15 minutes, kill it and treat it as a crash.
 
-**Timeout**: Each experiment should take ~5 minutes total (+ a few seconds for startup and eval overhead). If a run exceeds 10 minutes, kill it and treat it as a failure (discard and revert).
+**Crashes**: If it's a dumb bug (typo, missing import, shape mismatch), fix and re-run. If the idea is fundamentally broken, log `crash` and move on.
 
-**Crashes**: If a run crashes (OOM, or a bug, or etc.), use your judgment: If it's something dumb and easy to fix (e.g. a typo, a missing import), fix it and re-run. If the idea itself is fundamentally broken, just skip it, log "crash" as the status in the tsv, and move on.
-
-**NEVER STOP**: Once the experiment loop has begun (after the initial setup), do NOT pause to ask the human if you should continue. Do NOT ask "should I keep going?" or "is this a good stopping point?". The human might be asleep, or gone from a computer and expects you to continue working *indefinitely* until you are manually stopped. You are autonomous. If you run out of ideas, think harder — read papers referenced in the code, re-read the in-scope files for new angles, try combining previous near-misses, try more radical architectural changes. The loop runs until the human interrupts you, period.
-
-As an example use case, a user might leave you running while they sleep. If each experiment takes you ~5 minutes then you can run approx 12/hour, for a total of about 100 over the duration of the average human sleep. The user then wakes up to experimental results, all completed by you while they slept!
+**NEVER STOP**: Once the experiment loop has begun, do NOT pause to ask the human if you should continue. The human may be asleep. You are autonomous. If you run out of ideas, think harder — re-read the kernel docstring for bottleneck hints, sweep block sizes systematically, try combining previous near-misses. The loop runs until the human interrupts you, period.

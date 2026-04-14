@@ -1,27 +1,28 @@
 [project]
-name = "autoresearch"
+name = "kernel-autoresearch"
 version = "0.1.0"
-description = "Autonomous pretraining research swarm"
+description = "Autonomous kernel optimization research for Ascend 950"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "kernels>=0.11.7",
-    "matplotlib>=3.10.8",
-    "numpy>=2.2.6",
-    "pandas>=2.3.3",
-    "pyarrow>=21.0.0",
-    "requests>=2.32.0",
-    "rustbpe>=0.1.0",
-    "tiktoken>=0.11.0",
-    "torch==2.9.1",
+    "einops>=0.8.0",
+    "numpy>=1.26.0",
+    "pytest>=8.0.0",
+    "torch>=2.1.0",
 ]
 
-[tool.uv.sources]
-torch = [
-    { index = "pytorch-cu128" },
-]
-
-[[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
-explicit = true
+# ---------------------------------------------------------------------------
+# NOTE: Ascend-specific dependencies are NOT on PyPI.
+# Install them from the CANN toolkit before using this project:
+#
+#   1. CANN toolkit (includes Ascend driver, runtime, compiler)
+#      https://www.hiascend.com/software/cann
+#
+#   2. torch-npu (PyTorch adapter for Ascend NPU)
+#      pip install torch-npu   (or install from CANN package)
+#
+#   3. triton-ascend (Triton compiler backend for Ascend)
+#      pip install triton-ascend   (or install from CANN package)
+#
+# After the CANN stack is installed, uv sync installs the remaining deps.
+# ---------------------------------------------------------------------------

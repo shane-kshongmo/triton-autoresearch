@@ -19,5 +19,9 @@ AGENTS.md
 # Experimental code/artifacts
 dev/
 
+# msprof profiling output
+prof/
+run.log
+
 # Results file
 results.tsv
